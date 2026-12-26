@@ -3,6 +3,7 @@ Contributor Manager - Handle contributor registry operations.
 """
 
 import argparse
+import base64
 import os
 import sys
 import subprocess
@@ -28,26 +29,25 @@ class ContributorManager:
         self.gist_url = self.config['gist']['registry_url']
         self.repo_dir = None
     
+    def run_gist_git(self, *args, **kwargs):
+        # Scope authentication to Gist without storing it in the remote URL.
+        credentials = base64.b64encode(f"x-access-token:{self.gist_pat}".encode()).decode()
+        subprocess.run(
+            ['git', '--config-env=http.https://gist.github.com/.extraHeader=GIST_AUTH', *args],
+            env={**os.environ, 'GIST_AUTH': f'Authorization: Basic {credentials}'},
+            check=True,
+            **kwargs
+        )
+
     def clone_gist(self):
         """Clone Gist repository to temp directory."""
-        # Create unique temp directory to avoid race conditions
         self.repo_dir = tempfile.mkdtemp(prefix='contributor_gist_')
-        
-        # Clone with authentication
-        auth_url = self.gist_url.replace('https://', f'https://{self.gist_pat}@')
-        
         try:
-            subprocess.run(
-                ['git', 'clone', auth_url, self.repo_dir],
-                check=True,
-                capture_output=True,
-                text=True
-            )
+            self.run_gist_git('clone', self.gist_url, self.repo_dir, capture_output=True, text=True)
         except subprocess.CalledProcessError as e:
-            # Redact PAT from error message to prevent leakage
             safe_error = e.stderr.replace(self.gist_pat, '***REDACTED***')
-            raise RuntimeError(f"Failed to clone Gist: {safe_error}")
-    
+            raise RuntimeError(f"Failed to clone Gist: {safe_error}") from e
+
     def contributor_exists(self, username: str) -> bool:
         """Check if contributor already exists in registry."""
         if not self.repo_dir:
@@ -97,7 +97,7 @@ class ContributorManager:
                 ['git', '-C', self.repo_dir, 'commit', '-m', f'Add contributor: {username}'],
                 check=True
             )
-            subprocess.run(['git', '-C', self.repo_dir, 'push'], check=True)
+            self.run_gist_git('-C', self.repo_dir, 'push')
             return True
         except subprocess.CalledProcessError as e:
             print(f"Failed to commit/push: {e}")
@@ -161,7 +161,7 @@ class ContributorManager:
                 ['git', '-C', self.repo_dir, 'commit', '-m', f'Update contributor: {username} (PR #{pr_data["pr_number"]})'],
                 check=True
             )
-            subprocess.run(['git', '-C', self.repo_dir, 'push'], check=True)
+            self.run_gist_git('-C', self.repo_dir, 'push')
             return True
         except subprocess.CalledProcessError as e:
             print(f"Failed to commit/push: {e}")
@@ -180,7 +180,6 @@ def main():
     parser.add_argument('--pr-title', help='PR title')
     parser.add_argument('--lines-changed', type=int, default=0, help='Lines changed')
     parser.add_argument('--labels', help='PR labels (JSON array string)')
-    parser.add_argument('--gist-pat', required=True, help='GitHub PAT for Gist')
     parser.add_argument('--output-file', help='Output file for results')
     
     args = parser.parse_args()
@@ -213,7 +212,7 @@ def main():
             parser.error(f"add_pr action requires: --{', --'.join(missing)}")
     
     try:
-        manager = ContributorManager(args.gist_pat)
+        manager = ContributorManager(os.getenv('GIST_PAT'))
         
         if args.action == 'check_exists':
             exists = manager.contributor_exists(args.username)
